@@ -3,7 +3,7 @@ param(
     [string]$TemplatePath = "",
     [string]$TargetPath = "",
     [switch]$Overwrite,
-    [switch]$SkipWeChat,
+    [switch]$SendWeChat,
     [switch]$Silent
 )
 
@@ -170,19 +170,32 @@ function Resolve-OpenableTemplatePath {
             $_.Name -notmatch "TESTE|LIMPO|CORRIGIDO|COMPLETO|GERADO|FINAL"
         } |
         Sort-Object LastWriteTime -Descending |
+        Select-Object -First 2 |
         ForEach-Object {
             if (-not $candidates.Contains($_.FullName)) { [void]$candidates.Add($_.FullName) }
         }
 
-    foreach ($candidate in @($candidates)) {
+    # Limita a no maximo 3 candidatos para nao abrir dezenas de workbooks
+    $candidatesList = @($candidates | Select-Object -First 3)
+
+    foreach ($candidate in $candidatesList) {
         $testWorkbook = $null
         try {
+            Trace-Step "Testando modelo candidato: $candidate"
             $testWorkbook = $Excel.Workbooks.Open($candidate, 0, $true)
             [void]$testWorkbook.Worksheets.Item("PAGAMENTOS")
             $testWorkbook.Close($false) | Out-Null
+            $testWorkbook = $null
             return $candidate
         } catch {
-            try { if ($null -ne $testWorkbook) { $testWorkbook.Close($false) | Out-Null } } catch {}
+            Trace-Step "Candidato falhou: $($_.Exception.Message)"
+            try {
+                if ($null -ne $testWorkbook) {
+                    $testWorkbook.Close($false) | Out-Null
+                    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($testWorkbook)
+                    $testWorkbook = $null
+                }
+            } catch {}
         }
     }
 
@@ -196,25 +209,36 @@ function Resolve-ValegFormatTemplatePath {
     )
 
     $root = Get-SaldoCliente2026Root -PathHint $BaseDir
+    # Limita a 3 candidatos para nao abrir dezenas de workbooks antigos
     $candidates = Get-ChildItem -LiteralPath $root -Recurse -File -Filter "VALEG + OUT *.xlsx" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.DirectoryName -ne $BaseDir -and
             $_.Name -notmatch "TESTE|LIMPO|CORRIGIDO|COMPLETO|GERADO|FINAL"
         } |
-        Sort-Object LastWriteTime -Descending
+        Sort-Object LastWriteTime -Descending |
+        Select-Object -First 3
 
     foreach ($candidate in @($candidates)) {
         $testWorkbook = $null
         try {
+            Trace-Step "Testando formato VALEG: $($candidate.FullName)"
             $testWorkbook = $Excel.Workbooks.Open($candidate.FullName, 0, $true)
             $testSheet = $testWorkbook.Worksheets.Item("PAGAMENTOS")
             if (Test-ValegTemplateUsable -Sheet $testSheet) {
                 $testWorkbook.Close($false) | Out-Null
+                $testWorkbook = $null
                 return $candidate.FullName
             }
             $testWorkbook.Close($false) | Out-Null
+            $testWorkbook = $null
         } catch {
-            try { if ($null -ne $testWorkbook) { $testWorkbook.Close($false) | Out-Null } } catch {}
+            try {
+                if ($null -ne $testWorkbook) {
+                    $testWorkbook.Close($false) | Out-Null
+                    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($testWorkbook)
+                    $testWorkbook = $null
+                }
+            } catch {}
         }
     }
 
@@ -323,43 +347,121 @@ function Replace-ModelPictures {
         [int]$ValegEndRow = 6
     )
 
-    $pictures = @($TargetSheet.Shapes | Sort-Object Left)
-    if ($pictures.Count -lt 3) { return }
+    $allShapes = @($TargetSheet.Shapes)
+    $shapeCount = $allShapes.Count
+    Trace-Step ("Replace-ModelPictures: encontrados $shapeCount shapes no total.")
+    if ($shapeCount -eq 0) { return }
 
-    $slots = @(
-        @{ Shape=$pictures[0]; Sheet="RESUMO SALDO"; Address="A1:B32" },
-        @{ Shape=$pictures[1]; Sheet="IN"; Address="H3:I17" },
-        @{ Shape=$pictures[2]; Sheet="IN"; Address="K3:L30" }
+    # 1) Identifica os 3 maiores shapes (por area) como as imagens principais
+    #    e salva suas posicoes ordenadas da esquerda para a direita
+    $shapeInfo = @()
+    foreach ($s in $allShapes) {
+        $shapeInfo += [pscustomobject]@{
+            Name   = $s.Name
+            Left   = [double]$s.Left
+            Top    = [double]$s.Top
+            Width  = [double]$s.Width
+            Height = [double]$s.Height
+            Area   = [double]$s.Width * [double]$s.Height
+        }
+    }
+    # Pega os 3 maiores (por area) e ordena por Left (esquerda pra direita)
+    $main3 = @($shapeInfo | Sort-Object Area -Descending | Select-Object -First 3 | Sort-Object Left)
+    Trace-Step ("3 shapes principais (por area): $($main3 | ForEach-Object { $_.Name + '(L=' + [int]$_.Left + ',W=' + [int]$_.Width + ',H=' + [int]$_.Height + ')' })")
+
+    # 2) Deleta TODOS os shapes da sheet (resolve o problema de shapes extras nao deletados)
+    Trace-Step ("Deletando todos os $shapeCount shapes...")
+    for ($i = $shapeCount; $i -ge 1; $i--) {
+        try { $TargetSheet.Shapes.Item($i).Delete() | Out-Null } catch {}
+    }
+    Start-Sleep -Milliseconds 500
+
+    # Verifica se realmente deletou tudo
+    $remaining = $TargetSheet.Shapes.Count
+    if ($remaining -gt 0) {
+        Trace-Step ("AVISO: Ainda restam $remaining shapes apos deletar. Tentando novamente...")
+        for ($i = $remaining; $i -ge 1; $i--) {
+            try { $TargetSheet.Shapes.Item($i).Delete() | Out-Null } catch {}
+        }
+        Start-Sleep -Milliseconds 300
+    }
+
+    # 3) Define as 3 imagens a colar, mapeadas as posicoes salvas (esquerda pra direita)
+    $sources = @(
+        @{ Sheet="RESUMO SALDO"; Address="A1:B32"; IsResumo=$true },
+        @{ Sheet="IN"; Address="H3:I17"; IsResumo=$false },
+        @{ Sheet="IN"; Address="K3:L30"; IsResumo=$false }
     )
 
-    foreach ($slot in $slots) {
-        $oldShape = $slot.Shape
-        $left = $oldShape.Left
-        $top = $oldShape.Top
-        $width = $oldShape.Width
-        $height = $oldShape.Height
+    # 4) Cola cada imagem na posicao correspondente
+    #    SEM ScreenUpdating=false (CopyPicture xlScreen PRECISA da tela visivel!)
+    for ($idx = 0; $idx -lt 3; $idx++) {
+        $src = $sources[$idx]
+        $pos = if ($idx -lt $main3.Count) { $main3[$idx] } else { $null }
 
-        $sourceSheet = Get-WorksheetByName -Workbook $SourceWorkbook -Name $slot.Sheet
-        $sourceRange = $sourceSheet.Range($slot.Address)
-        $sourceRange.CopyPicture(1, 2) | Out-Null
-        Start-Sleep -Milliseconds 250
+        $sourceSheet = Get-WorksheetByName -Workbook $SourceWorkbook -Name $src.Sheet
+        $sourceRange = $sourceSheet.Range($src.Address)
 
-        $TargetSheet.Paste() | Out-Null
+        # Ativa a sheet de origem para o Excel renderizar os dados na tela
+        $sourceSheet.Activate() | Out-Null
+        Start-Sleep -Milliseconds 500
+
+        # Limpa clipboard
+        $TargetSheet.Application.CutCopyMode = $false
+
+        # Tenta copiar e colar com retry (ate 3 tentativas)
+        $pasteOk = $false
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                Trace-Step ("Copiando '$($src.Sheet)/$($src.Address)' tentativa $attempt...")
+                $sourceRange.CopyPicture(1, 2) | Out-Null  # xlScreen=1, xlPicture=2
+                Start-Sleep -Milliseconds 800
+
+                # Volta para a sheet de destino e cola
+                $TargetSheet.Activate() | Out-Null
+                Start-Sleep -Milliseconds 300
+                $TargetSheet.Paste() | Out-Null
+                $pasteOk = $true
+                Trace-Step ("Imagem '$($src.Sheet)/$($src.Address)' colada com sucesso.")
+                break
+            } catch {
+                Trace-Step ("Tentativa $attempt falhou: $($_.Exception.Message)")
+                $TargetSheet.Application.CutCopyMode = $false
+                Start-Sleep -Milliseconds (800 * $attempt)
+            }
+        }
+
+        if (-not $pasteOk) {
+            Trace-Step ("AVISO: Nao consegui colar '$($src.Sheet)/$($src.Address)' apos 3 tentativas.")
+            continue
+        }
+
+        Start-Sleep -Milliseconds 300
+
+        # Pega o shape recem-colado (ultimo da colecao)
         $newShape = $TargetSheet.Shapes.Item($TargetSheet.Shapes.Count)
-        $newShape.Left = $left
-        $newShape.Top = $top
-        $newShape.Width = $width
-        $newShape.Height = $height
-        if ($slot.Sheet -eq "RESUMO SALDO") {
-            # Posiciona o resumo saldo abaixo do bloco VALEG para nao ficar em cima
+
+        # Posiciona usando as coordenadas salvas do template
+        if ($null -ne $pos) {
+            try { $newShape.LockAspectRatio = 0 } catch {}  # msoFalse
+            $newShape.Left = $pos.Left
+            $newShape.Top = $pos.Top
+            $newShape.Width = $pos.Width
+            $newShape.Height = $pos.Height
+        }
+
+        # Ajuste especial para RESUMO SALDO - posiciona abaixo do bloco VALEG
+        if ($src.IsResumo) {
             $targetRow = [Math]::Max(6, $ValegEndRow + 2)
             $newShape.Top = [double]$TargetSheet.Cells.Item($targetRow, 1).Top
-            # Alinha na Coluna C (3) para ficar mais centralizado e nao na pontinha
             $newShape.Left = [double]$TargetSheet.Cells.Item($targetRow, 3).Left
         }
-        $oldShape.Delete() | Out-Null
+
+        Trace-Step ("Shape $idx posicionado: Left=$([int]$newShape.Left) Top=$([int]$newShape.Top)")
         $TargetSheet.Application.CutCopyMode = $false
     }
+
+    Trace-Step "Replace-ModelPictures concluido."
 }
 
 function Read-ValegRows {
@@ -755,7 +857,7 @@ try {
     $sheet.ExportAsFixedFormat(0, $pdfPath) | Out-Null
     Trace-Step "pdf exportado em $pdfPath"
 
-    if (-not $SkipWeChat) {
+    if ($SendWeChat) {
         Trace-Step "iniciando colagem no WeChat em 2 segundos..."
         Start-Sleep -Seconds 2
         Paste-PdfToWeChatDraft -PdfPath $pdfPath -GroupName $ResumoGrupoWeChat
@@ -765,10 +867,10 @@ try {
         Write-Host "VALEG + OUT gerado: $TargetPath"
         Write-Host "PDF gerado: $pdfPath"
         Write-Host "Modelo usado: $TemplatePath"
-        if (-not $SkipWeChat) { Write-Host "PDF colado no WeChat como rascunho: $ResumoGrupoWeChat" }
+        if ($SendWeChat) { Write-Host "PDF colado no WeChat como rascunho: $ResumoGrupoWeChat" }
     } else {
         $msg = "VALEG + OUT gerado:`n$TargetPath`n`nPDF:`n$pdfPath`n`nModelo usado:`n$TemplatePath"
-        if (-not $SkipWeChat) { $msg += "`n`nPDF colado no WeChat como rascunho:`n$ResumoGrupoWeChat" }
+        if ($SendWeChat) { $msg += "`n`nPDF colado no WeChat como rascunho:`n$ResumoGrupoWeChat" }
         [System.Windows.Forms.MessageBox]::Show($msg, "Criar VALEG + OUT") | Out-Null
     }
 } catch {
@@ -781,6 +883,7 @@ try {
     try { if ($null -ne $valegFormatWorkbook) { $valegFormatWorkbook.Close($false) | Out-Null } } catch {}
     try { if ($null -ne $templateWorkbook -and -not [object]::ReferenceEquals($templateWorkbook, $targetWorkbook)) { $templateWorkbook.Close($false) | Out-Null } } catch {}
     try { if ($null -ne $sourceWorkbook) { $sourceWorkbook.Close($false) | Out-Null } } catch {}
+    try { $excel.ScreenUpdating = $true } catch {}
     try { $excel.DisplayAlerts = $true } catch {}
     try { $excel.Quit() | Out-Null } catch {}
     try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($excel) } catch {}
