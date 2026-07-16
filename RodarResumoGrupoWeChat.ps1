@@ -9,10 +9,23 @@ function Select-WorkbookPath {
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
     $dialog.Title = "Escolha a planilha Saldo cliente do dia"
     $dialog.Filter = "Planilhas Excel (*.xlsx;*.xlsm)|*.xlsx;*.xlsm|Todos os arquivos (*.*)|*.*"
-    $dialog.InitialDirectory = "C:\Users\felip\Dropbox\ETH\Saldo cliente\2026"
+    
+    $baseDir = Join-Path $PSScriptRoot "2026"
+    if (-not (Test-Path -LiteralPath $baseDir)) {
+        $baseDir = Join-Path $env:USERPROFILE "Dropbox\ETH\Saldo cliente\2026"
+    }
+    if (Test-Path -LiteralPath $baseDir) {
+        $dialog.InitialDirectory = $baseDir
+    }
     $dialog.Multiselect = $false
 
-    if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    # Create a topmost window owner to force the dialog to the front
+    $form = New-Object System.Windows.Forms.Form
+    $form.TopMost = $true
+    $result = $dialog.ShowDialog($form)
+    $form.Dispose()
+
+    if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
         return $dialog.FileName
     }
 
