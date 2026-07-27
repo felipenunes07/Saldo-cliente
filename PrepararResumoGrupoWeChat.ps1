@@ -438,7 +438,16 @@ try {
 
     Write-Log "Gerando RESUMO_IN"
     $summaryPath = Join-Path $outputDir ("{0:D2}_RESUMO_IN.png" -f $order)
-    Export-RangeImage -Sheet $inSheet -Address "H3:L30" -OutputPath $summaryPath
+    # Detecta a ultima linha usada nas colunas H:L para acompanhar o tamanho da tabela
+    $resumoInLastRow = 4
+    foreach ($c in 8..12) {
+        try {
+            $r = $inSheet.Cells($inSheet.Rows.Count, $c).End(-4162).Row
+            if ($r -gt $resumoInLastRow) { $resumoInLastRow = $r }
+        } catch {}
+    }
+    Write-Log "RESUMO_IN range: H3:L$resumoInLastRow"
+    Export-RangeImage -Sheet $inSheet -Address "H3:L$resumoInLastRow" -OutputPath $summaryPath
     [void]$queue.Add([pscustomobject]@{ Ordem=$order; GrupoWeChat=$GroupName; Tipo="RESUMO_IN"; Imagem=$summaryPath })
     $order++
 

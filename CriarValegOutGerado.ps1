@@ -340,6 +340,22 @@ function Test-ValegTemplateUsable {
     return [bool]$rows.HasDataBeforeTotal
 }
 
+function Get-LastUsedRow {
+    param(
+        [object]$Sheet,
+        [int[]]$Columns,
+        [int]$MinRow = 2
+    )
+    $last = $MinRow
+    foreach ($c in $Columns) {
+        try {
+            $r = $Sheet.Cells($Sheet.Rows.Count, $c).End(-4162).Row # xlUp
+            if ($r -gt $last) { $last = $r }
+        } catch {}
+    }
+    return $last
+}
+
 function Replace-ModelPictures {
     param(
         [object]$SourceWorkbook,
@@ -387,10 +403,18 @@ function Replace-ModelPictures {
     }
 
     # 3) Define as 3 imagens a colar, mapeadas as posicoes salvas (esquerda pra direita)
+    #    A ultima linha e detectada automaticamente para acompanhar o tamanho das tabelas
+    $resumoSheetSrc = Get-WorksheetByName -Workbook $SourceWorkbook -Name "RESUMO SALDO"
+    $inSheetSrc = Get-WorksheetByName -Workbook $SourceWorkbook -Name "IN"
+    $resumoLastRow = Get-LastUsedRow -Sheet $resumoSheetSrc -Columns @(1, 2) -MinRow 2
+    $inHILastRow = Get-LastUsedRow -Sheet $inSheetSrc -Columns @(8, 9) -MinRow 4
+    $inKLLastRow = Get-LastUsedRow -Sheet $inSheetSrc -Columns @(11, 12) -MinRow 4
+    Trace-Step ("Intervalos dinamicos: RESUMO SALDO A1:B$resumoLastRow | IN H3:I$inHILastRow | IN K3:L$inKLLastRow")
+
     $sources = @(
-        @{ Sheet="RESUMO SALDO"; Address="A1:B32"; IsResumo=$true },
-        @{ Sheet="IN"; Address="H3:I17"; IsResumo=$false },
-        @{ Sheet="IN"; Address="K3:L30"; IsResumo=$false }
+        @{ Sheet="RESUMO SALDO"; Address="A1:B$resumoLastRow"; IsResumo=$true },
+        @{ Sheet="IN"; Address="H3:I$inHILastRow"; IsResumo=$false },
+        @{ Sheet="IN"; Address="K3:L$inKLLastRow"; IsResumo=$false }
     )
 
     # 4) Cola cada imagem na posicao correspondente
