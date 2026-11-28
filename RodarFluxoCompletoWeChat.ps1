@@ -99,8 +99,14 @@ Write-Host ""
 Write-Host "Fila encontrada:"
 Write-Host $queuePath
 
+$global:LASTEXITCODE = 0
 Run-Step "3 - Colar WeChat Rascunhos" {
     & $colarScript -QueuePath $queuePath -AutoStart -NoFinalMessage
+}
+if ($global:LASTEXITCODE -eq 2) {
+    Write-Host ""
+    Write-Host "ATENCAO: algumas imagens nao colaram. Veja a lista acima antes de enviar."
+    exit 2
 }
 
 Write-Host ""
