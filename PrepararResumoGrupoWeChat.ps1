@@ -169,6 +169,19 @@ function Color-From-Hex {
     return $r + ($g * 256) + ($b * 65536)
 }
 
+# DIAMOND, CLEEND e AMD saem sempre (mesmo vazios); KELLYTON e qualquer banco novo da aba IN saem
+# quando tiverem linha no dia, em vez de sumirem do resumo.
+function Get-ResumoBanks {
+    param([object[]]$InRows)
+    $fixed = @("DIAMOND", "CLEEND", "AMD")
+    $known = @("KELLYTON")
+    $present = @($InRows | ForEach-Object { (Normalize-Text $_.C4).ToUpperInvariant() } |
+        Where-Object { $_ -and $_ -notin @("CHEQUE", "DINHEIRO") } | Select-Object -Unique)
+    $extra = @($known | Where-Object { $_ -in $present })
+    $extra += @($present | Where-Object { $_ -notin $fixed -and $_ -notin $known } | Sort-Object)
+    return @($fixed + $extra)
+}
+
 function Add-TableImage {
     param(
         [object]$Workbook,
@@ -397,17 +410,25 @@ try {
         "DIAMOND" = "#12AEE3"
         "CLEEND" = "#50E87A"
         "AMD" = "#FFFFFF"
+        "KELLYTON" = "#000000"
     }
     $bankTextColors = @{
         "DIAMOND" = "#FFFFFF"
         "CLEEND" = "#000000"
         "AMD" = "#000000"
+        "KELLYTON" = "#FFFFFF"
     }
-    foreach ($bank in @("DIAMOND", "CLEEND", "AMD")) {
+    foreach ($bank in @(Get-ResumoBanks -InRows $inRows)) {
         Write-Log "Gerando banco $bank"
+        if (-not $bankColors.ContainsKey($bank)) {
+            Write-Log "AVISO: banco $bank sem cor definida, usando branco"
+            $bankColors[$bank] = "#FFFFFF"
+            $bankTextColors[$bank] = "#000000"
+        }
         $rows = @($inRows | Where-Object { (Normalize-Text $_.C4).ToUpperInvariant() -eq $bank })
-        $path = Join-Path $outputDir ("{0:D2}_{1}.png" -f $order, $bank)
-        Add-TableImage -Workbook $reportWorkbook -SheetName $bank -Rows $rows -OutputPath $path -BankColor $bankColors[$bank] -BankTextColor $bankTextColors[$bank]
+        $safeBank = $bank -replace '[^A-Za-z0-9_-]', '_'
+        $path = Join-Path $outputDir ("{0:D2}_{1}.png" -f $order, $safeBank)
+        Add-TableImage -Workbook $reportWorkbook -SheetName $safeBank -Rows $rows -OutputPath $path -BankColor $bankColors[$bank] -BankTextColor $bankTextColors[$bank]
         [void]$queue.Add([pscustomobject]@{ Ordem=$order; GrupoWeChat=$GroupName; Tipo=$bank; Imagem=$path })
         $order++
     }
