@@ -124,3 +124,34 @@ Describe "Get-StaleWorkbookWarning no resumo" {
         Remove-Item -LiteralPath $dir -Recurse -Force
     }
 }
+
+Describe "Get-QueueImagePaths" {
+    It "separa as partes de um bloco alto" {
+        $paths = @(Get-QueueImagePaths "C:\x\652_comprovantes_1de2.png|C:\x\652_comprovantes_2de2.png")
+        $paths.Count | Should Be 2
+        $paths[1] | Should Be "C:\x\652_comprovantes_2de2.png"
+    }
+    It "aceita uma imagem so" {
+        @(Get-QueueImagePaths "C:\x\16_comprovantes.png").Count | Should Be 1
+    }
+    It "cliente so com OUT nao tem comprovante" {
+        @(Get-QueueImagePaths "").Count | Should Be 0
+    }
+}
+
+Describe "Get-MissingSaldoWarning" {
+    It "avisa quem vai sem imagem de saldo (02/12: todos)" {
+        $items = @(
+            [pscustomobject]@{ Cliente = "116A"; StatusSaldo = "REVISAR_SALDO_CLIENTES"; ImagemSaldo = "" },
+            [pscustomobject]@{ Cliente = "VALEG"; StatusSaldo = "NAO_PRECISA"; ImagemSaldo = "" },
+            [pscustomobject]@{ Cliente = "16"; StatusSaldo = "OK"; ImagemSaldo = "C:\x\16_saldo.png" }
+        )
+        $warning = Get-MissingSaldoWarning -Items $items
+        $warning | Should Match "116A"
+        $warning | Should Not Match "VALEG"
+        $warning | Should Not Match "16[^A]"
+    }
+    It "fica quieto quando todos tem saldo" {
+        Get-MissingSaldoWarning -Items @([pscustomobject]@{ Cliente = "16"; StatusSaldo = "OK"; ImagemSaldo = "C:\x\16_saldo.png" }) | Should BeNullOrEmpty
+    }
+}

@@ -205,44 +205,84 @@ function Find-SaldoBlock {
     return $null
 }
 
+# Em 02/12/2026 a planilha veio com "Saldo Antiigo >" em todos os blocos e nenhum saldo foi gerado.
+function Test-SaldoAntigoLabel {
+    param([string]$Label)
+    return ((Normalize-Text $Label).ToUpperInvariant() -match '^SALDO\s+ANT')
+}
+
+# Bloco do cliente: celula com o cliente, "Saldo Antigo >" a direita, 10 linhas x 3 colunas, com a linha OUT no meio.
+function Get-SaldoBlocksFromValues {
+    param([object[,]]$Values, [int]$BaseRow = 1, [int]$BaseCol = 1)
+    $map = [ordered]@{}
+    $r0 = $Values.GetLowerBound(0); $r1 = $Values.GetUpperBound(0)
+    $c0 = $Values.GetLowerBound(1); $c1 = $Values.GetUpperBound(1)
+    for ($r = $r0; $r -le $r1; $r++) {
+        for ($c = $c0; $c -lt $c1; $c++) {
+            $client = Normalize-Text $Values[$r, $c]
+            if ([string]::IsNullOrWhiteSpace($client) -or $map.Contains($client)) { continue }
+            if (-not (Test-SaldoAntigoLabel $Values[$r, ($c + 1)])) { continue }
+
+            $outValue = 0.0
+            for ($k = $r + 1; $k -le [Math]::Min($r + 9, $r1); $k++) {
+                if ((Normalize-Text $Values[$k, ($c + 1)]).ToUpperInvariant() -ne "OUT") { continue }
+                if ($c + 2 -le $c1) {
+                    $raw = [string]$Values[$k, ($c + 2)]
+                    $parsed = 0.0
+                    if ([double]::TryParse($raw, [ref]$parsed)) { $outValue = $parsed }
+                }
+                break
+            }
+
+            $startRow = $BaseRow + ($r - $r0)
+            $startCol = $BaseCol + ($c - $c0)
+            $map[$client] = [pscustomobject]@{
+                StartRow = $startRow
+                EndRow = $startRow + 9
+                StartCol = $startCol
+                EndCol = $startCol + 2
+                OutValue = $outValue
+            }
+        }
+    }
+    return $map
+}
+
+# Cliente sem bloco de IN no Diario mas com OUT no dia: recebe so o print do Saldo Clientes.
+function Get-OutOnlyClients {
+    param([object]$SaldoBlockMap, [string[]]$DiarioClients)
+    return @($SaldoBlockMap.Keys | Where-Object { $DiarioClients -notcontains $_ -and $SaldoBlockMap[$_].OutValue -ne 0 })
+}
+
+# Divide as linhas [FirstRow..] em partes que nao passam de MaxHeight (mesma unidade de RowHeights).
+function Split-RowRanges {
+    param([int]$FirstRow, [double[]]$RowHeights, [double]$MaxHeight)
+    $ranges = @()
+    $start = $FirstRow
+    $height = 0.0
+    for ($i = 0; $i -lt $RowHeights.Count; $i++) {
+        if ($height -gt 0 -and ($height + $RowHeights[$i]) -gt $MaxHeight) {
+            $ranges += [pscustomobject]@{ Start = $start; End = $FirstRow + $i - 1 }
+            $start = $FirstRow + $i
+            $height = 0.0
+        }
+        $height += $RowHeights[$i]
+    }
+    $ranges += [pscustomobject]@{ Start = $start; End = $FirstRow + $RowHeights.Count - 1 }
+    return $ranges
+}
+
 function Build-SaldoBlockMap {
     param([object]$Sheet)
 
     Write-PrepareLog "Indexando aba Saldo Clientes inicio"
-    $map = @{}
     $usedRange = $Sheet.UsedRange
     $values = $usedRange.Value2
-    $baseRow = $usedRange.Row
-    $baseCol = $usedRange.Column
-
     if ($null -eq $values) {
         Write-PrepareLog "Indexando aba Saldo Clientes fim - vazio"
-        return $map
+        return [ordered]@{}
     }
-
-    $rowCount = $values.GetLength(0)
-    $colCount = $values.GetLength(1)
-
-    for ($r = 1; $r -le $rowCount; $r++) {
-        for ($c = 1; $c -lt $colCount; $c++) {
-            $client = Normalize-Text $values[$r, $c]
-            if ([string]::IsNullOrWhiteSpace($client)) { continue }
-
-            $nextCol = $c + 1
-            $label = (Normalize-Text $values[$r, $nextCol]).ToUpperInvariant()
-            if ($label -notlike "SALDO ANTIGO*") { continue }
-
-            if (-not $map.ContainsKey($client)) {
-                $map[$client] = [pscustomobject]@{
-                    StartRow = $baseRow + $r - 1
-                    EndRow = $baseRow + $r + 8
-                    StartCol = $baseCol + $c - 1
-                    EndCol = $baseCol + $c + 1
-                }
-            }
-        }
-    }
-
+    $map = Get-SaldoBlocksFromValues -Values $values -BaseRow $usedRange.Row -BaseCol $usedRange.Column
     Write-PrepareLog "Indexando aba Saldo Clientes fim - $($map.Count) blocos"
     return $map
 }
@@ -330,6 +370,48 @@ function Export-RangeToImage {
     }
 }
 
+function Get-ImageHeight {
+    param([string]$Path)
+    $image = [System.Drawing.Image]::FromFile($Path)
+    try { return $image.Height } finally { $image.Dispose() }
+}
+
+# O WeChat 3.9 nao cola imagem muito alta: 7694 px colou, 10702 e 12046 px nao (01/12 e 02/12/2026, clientes 652 e 1).
+# Acima de MaxHeightPx, exporta o bloco em partes cortadas entre linhas.
+function Export-ComprovanteImages {
+    param([object]$Sheet, [int]$HeaderRow, [int]$TotalRow, [string]$OutputDir, [string]$SafeClient, [int]$MaxHeightPx = 8000)
+    $fullPath = Join-Path $OutputDir ("{0}_comprovantes.png" -f $SafeClient)
+    Export-RangeToImage -Sheet $Sheet -Address "E$($HeaderRow):I$($TotalRow)" -OutputPath $fullPath -Zoom 100 -DisplayGridlines $false
+    $heightPx = Get-ImageHeight $fullPath
+    if ($heightPx -le $MaxHeightPx) { return @($fullPath) }
+
+    $rowHeights = @(for ($row = $HeaderRow; $row -le $TotalRow; $row++) { [double]$Sheet.Rows.Item($row).Height })
+    $totalPoints = ($rowHeights | Measure-Object -Sum).Sum
+    $maxPoints = 0.95 * $MaxHeightPx * $totalPoints / $heightPx
+    $ranges = @(Split-RowRanges -FirstRow $HeaderRow -RowHeights $rowHeights -MaxHeight $maxPoints)
+    Write-PrepareLog "Imagem com $heightPx px de altura: o WeChat nao cola, dividindo em $($ranges.Count) partes"
+    Remove-Item -LiteralPath $fullPath
+
+    $paths = @()
+    for ($part = 1; $part -le $ranges.Count; $part++) {
+        $range = $ranges[$part - 1]
+        $partPath = Join-Path $OutputDir ("{0}_comprovantes_{1}de{2}.png" -f $SafeClient, $part, $ranges.Count)
+        Export-RangeToImage -Sheet $Sheet -Address "E$($range.Start):I$($range.End)" -OutputPath $partPath -Zoom 100 -DisplayGridlines $false
+        $paths += $partPath
+    }
+    return $paths
+}
+
+function Export-SaldoImage {
+    param([object]$Sheet, [object]$SaldoBlock, [string]$OutputPath)
+    $saldoAddress = "{0}{1}:{2}{3}" -f (ColumnName $SaldoBlock.StartCol), $SaldoBlock.StartRow, (ColumnName $SaldoBlock.EndCol), $SaldoBlock.EndRow
+    Write-PrepareLog "Saldo - $saldoAddress"
+    # Alta qualidade - zoom 200% + clipboard direto
+    Export-RangeToImage -Sheet $Sheet -Address $saldoAddress -OutputPath $OutputPath -Zoom 200 -DisplayGridlines $true
+}
+
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 if ([string]::IsNullOrWhiteSpace($WorkbookPath)) {
     $WorkbookPath = Select-WorkbookPath
 }
@@ -391,20 +473,13 @@ try {
         }
 
         $safeClient = ($client -replace '[\\/:*?"<>|]', '_')
-        $imagePath = Join-Path $outputDir ("{0}_comprovantes.png" -f $safeClient)
         $saldoImagePath = Join-Path $outputDir ("{0}_saldo.png" -f $safeClient)
-        $address = "E$($block.HeaderRow):I$($block.TotalRow)"
         Write-PrepareLog "Cliente $client - comprovantes inicio"
-        # Imagem 1 (Diario): Agora usa o metodo robusto via Clipboard
-        Export-RangeToImage -Sheet $diario -Address $address -OutputPath $imagePath -Zoom 100 -DisplayGridlines $false
+        $imagePaths = @(Export-ComprovanteImages -Sheet $diario -HeaderRow $block.HeaderRow -TotalRow $block.TotalRow -OutputDir $outputDir -SafeClient $safeClient)
         Write-PrepareLog "Cliente $client - comprovantes fim"
 
-        $saldoBlock = $null
-        if ($saldoBlockMap.ContainsKey($client)) {
-            $saldoBlock = $saldoBlockMap[$client]
-        }
         $saldoStatus = "OK"
-        if ($null -eq $saldoBlock) {
+        if (-not $saldoBlockMap.Contains($client)) {
             if ($saldoClientesOpcional -contains $client) {
                 $saldoStatus = "NAO_PRECISA"
             } else {
@@ -412,13 +487,7 @@ try {
             }
             $saldoImagePath = ""
         } else {
-            $startCol = ColumnName $saldoBlock.StartCol
-            $endCol = ColumnName $saldoBlock.EndCol
-            $saldoAddress = "$startCol$($saldoBlock.StartRow):$endCol$($saldoBlock.EndRow)"
-            Write-PrepareLog "Cliente $client - saldo inicio - $saldoAddress"
-            # Imagem 2 (Saldo): Alta qualidade - zoom 200% + clipboard direto
-            Export-RangeToImage -Sheet $saldoClientes -Address $saldoAddress -OutputPath $saldoImagePath -Zoom 200 -DisplayGridlines $true
-            Write-PrepareLog "Cliente $client - saldo fim"
+            Export-SaldoImage -Sheet $saldoClientes -SaldoBlock $saldoBlockMap[$client] -OutputPath $saldoImagePath
         }
 
         $status = if ([string]::IsNullOrWhiteSpace($groupName)) { "REVISAR_MAPEAMENTO" } else { "OK" }
@@ -429,7 +498,8 @@ try {
             Status = $status
             StatusSaldo = $saldoStatus
             Comprovantes = $block.FilledCount
-            Imagem = $imagePath
+            # Mais de uma imagem (bloco alto dividido) fica separada por "|".
+            Imagem = ($imagePaths -join "|")
             ImagemSaldo = $saldoImagePath
         }
 
@@ -439,12 +509,39 @@ try {
         Write-PrepareLog "Cliente $client fim - status=$status statusSaldo=$saldoStatus"
     }
 
+    $outOnly = @(Get-OutOnlyClients -SaldoBlockMap $saldoBlockMap -DiarioClients @($blocks | ForEach-Object { $_.Cliente }))
+    Write-PrepareLog ("Clientes so com OUT (sem IN no Diario): {0}" -f ($outOnly -join ", "))
+    foreach ($client in $outOnly) {
+        $index++
+        Show-Status "Gerando saldo do cliente $client (so OUT)..."
+        $groupName = if ($clientMap.ContainsKey($client)) { [string]$clientMap[$client] } else { "" }
+        $saldoImagePath = Join-Path $outputDir ("{0}_saldo.png" -f ($client -replace '[\\/:*?"<>|]', '_'))
+        Export-SaldoImage -Sheet $saldoClientes -SaldoBlock $saldoBlockMap[$client] -OutputPath $saldoImagePath
+        $status = if ([string]::IsNullOrWhiteSpace($groupName)) { "REVISAR_MAPEAMENTO" } else { "OK" }
+        $item = [pscustomobject]@{
+            Ordem = $index
+            Cliente = $client
+            GrupoWeChat = $groupName
+            Status = $status
+            StatusSaldo = "SO_OUT"
+            Comprovantes = 0
+            Imagem = ""
+            ImagemSaldo = $saldoImagePath
+        }
+        [void]$queue.Add($item)
+        if ($status -ne "OK") { [void]$review.Add($item) }
+        Write-PrepareLog "Cliente $client (so OUT) fim - status=$status"
+    }
+
     $queuePath = Join-Path $outputDir "fila_envio_wechat.csv"
     $queue | Export-Csv -LiteralPath $queuePath -NoTypeInformation -Encoding UTF8
 
     $previewPath = Join-Path $outputDir "Conferir_Imagens.html"
     $htmlRows = foreach ($item in $queue) {
-        $imageName = [System.IO.Path]::GetFileName($item.Imagem)
+        $comprovantesHtml = @(([string]$item.Imagem -split '\|') | Where-Object { $_ } | ForEach-Object {
+                "<img src=""$([System.IO.Path]::GetFileName($_))"" alt=""Comprovantes"">"
+            }) -join "`n"
+        if (-not $comprovantesHtml) { $comprovantesHtml = "<p><strong>Sem IN no dia (so OUT).</strong></p>" }
         $saldoImageName = if ([string]::IsNullOrWhiteSpace($item.ImagemSaldo)) { "" } else { [System.IO.Path]::GetFileName($item.ImagemSaldo) }
         $group = [System.Net.WebUtility]::HtmlEncode($item.GrupoWeChat)
         $client = [System.Net.WebUtility]::HtmlEncode($item.Cliente)
@@ -460,7 +557,7 @@ try {
     <span>Saldo Clientes: $statusSaldo</span>
   </div>
   <h2>Comprovantes Diario</h2>
-  <img src="$imageName" alt="Cliente $client">
+  $comprovantesHtml
   <h2>Saldo Clientes</h2>
   $saldoHtml
 </section>
@@ -489,6 +586,14 @@ try {
 </html>
 "@ | Set-Content -LiteralPath $previewPath -Encoding UTF8
 
+    $saldoWarning = ""
+    if ($saldoReview.Count -gt 0) {
+        $saldoWarning = "ATENCAO: {0} cliente(s) SEM imagem de saldo: {1}`nConfira na aba Saldo Clientes o bloco desses clientes (cliente + 'Saldo Antigo >')." -f
+            $saldoReview.Count, (($saldoReview | ForEach-Object { $_.Cliente }) -join ", ")
+        Write-PrepareLog $saldoWarning
+    }
+    $outOnlyLine = if ($outOnly.Count -gt 0) { "So OUT no dia (vai so o saldo): $($outOnly -join ', ')" } else { "" }
+
     $summaryPath = Join-Path $outputDir "LEIA_ME.txt"
     @(
         "Pacote de envio WeChat",
@@ -497,6 +602,8 @@ try {
         "Blocos encontrados: $($blocks.Count)",
         "Pendentes de mapeamento: $($review.Count)",
         "Sem bloco em Saldo Clientes: $($saldoReview.Count)",
+        $outOnlyLine,
+        $saldoWarning,
         "",
         "Abra Conferir_Imagens.html para ver todas as imagens no navegador.",
         "Use o arquivo fila_envio_wechat.csv para conferir cliente -> grupo -> imagem.",
@@ -508,12 +615,19 @@ try {
     if (-not $Silent) {
         Write-Progress -Activity "Preparando envio WeChat" -Completed
         if (-not $NoFinalMessage) {
-            [System.Windows.Forms.MessageBox]::Show("Pacote WeChat criado em:`n$outputDir`n`nPendentes de mapeamento: $($review.Count)`nSem bloco em Saldo Clientes: $($saldoReview.Count)`n`nPara conferir, abra Conferir_Imagens.html.", "Preparar WeChat") | Out-Null
+            $message = "Pacote WeChat criado em:`n$outputDir`n`nPendentes de mapeamento: $($review.Count)`nSem bloco em Saldo Clientes: $($saldoReview.Count)"
+            if ($outOnlyLine) { $message += "`n$outOnlyLine" }
+            if ($saldoWarning) { $message += "`n`n$saldoWarning" }
+            $message += "`n`nPara conferir, abra Conferir_Imagens.html."
+            $icon = if ($saldoWarning) { [System.Windows.Forms.MessageBoxIcon]::Warning } else { [System.Windows.Forms.MessageBoxIcon]::Information }
+            [System.Windows.Forms.MessageBox]::Show($message, "Preparar WeChat", [System.Windows.Forms.MessageBoxButtons]::OK, $icon) | Out-Null
         }
     } else {
         Write-Host "Pacote WeChat criado em: $outputDir"
         Write-Host "Fila: $queuePath"
         Write-Host "Conferencia: $previewPath"
+        if ($outOnlyLine) { Write-Host $outOnlyLine }
+        if ($saldoWarning) { Write-Host $saldoWarning }
     }
     Write-PrepareLog "Concluido"
 } catch {

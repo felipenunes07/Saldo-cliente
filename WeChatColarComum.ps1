@@ -124,6 +124,21 @@ function Export-FailedQueue {
     return $path
 }
 
+# Coluna Imagem da fila: bloco alto vem dividido em partes separadas por "|"; cliente so com OUT vem vazio.
+function Get-QueueImagePaths {
+    param([string]$Value)
+    return @(([string]$Value -split '\|') | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+}
+
+# Em 02/12/2026 a fila saiu sem nenhuma imagem de saldo e a colagem seguiu calada.
+function Get-MissingSaldoWarning {
+    param([object[]]$Items)
+    $missing = @($Items | Where-Object { [string]::IsNullOrWhiteSpace([string]$_.ImagemSaldo) -and $_.StatusSaldo -ne "NAO_PRECISA" })
+    if ($missing.Count -eq 0) { return $null }
+    return ("{0} cliente(s) vao SEM imagem de saldo: {1}. Confira a aba Saldo Clientes e rode 2 - Preparar Envio WeChat de novo." -f
+        $missing.Count, (($missing | ForEach-Object { $_.Cliente }) -join ", "))
+}
+
 function Find-WeChatTempDir {
     $root = Join-Path ([Environment]::GetFolderPath("MyDocuments")) "WeChat Files"
     if (-not (Test-Path -LiteralPath $root)) { return $null }
@@ -170,7 +185,8 @@ function Copy-ImageToClipboard {
 # Process.MainWindowHandle do WeChat pode ser a janela "Image Preview" ou um chat destacado;
 # a janela principal do WeChat 3.9 tem sempre a classe WeChatMainWndForPC.
 function Get-WeChatMainWindow {
-    $hwnd = [ColarWin32]::FindWindow("WeChatMainWndForPC", $null)
+    # [NullString]::Value: um $null aqui vira "" e o FindWindow passa a exigir janela sem titulo.
+    $hwnd = [ColarWin32]::FindWindow("WeChatMainWndForPC", [NullString]::Value)
     if ($hwnd -eq [IntPtr]::Zero) {
         throw "Nao encontrei a janela principal do WeChat. Abra o WeChat Desktop e deixe logado antes de rodar."
     }
@@ -249,8 +265,20 @@ function Test-FocusInSearchBox {
 
 # Devolve "conferido" (nome do chat lido na tela) ou "sem_conferencia" (tela nao legivel; esperou OpenDelayMs).
 # Se a tela mostra outro chat, aperta ESC e lanca erro: nada e colado no grupo errado.
+# Tenta duas vezes: em 02/12 o WeChat ainda estava preso na imagem gigante do cliente anterior e nao trocou de chat.
 function Open-WeChatChat {
     param([IntPtr]$Hwnd, [string]$Group, [int]$OpenTimeoutMs = 6000, [int]$OpenDelayMs = 1200)
+    try {
+        return Open-WeChatChatOnce -Hwnd $Hwnd -Group $Group -OpenTimeoutMs $OpenTimeoutMs -OpenDelayMs $OpenDelayMs
+    } catch {
+        Write-ColarLog "  abrir chat falhou, tentando de novo: $($_.Exception.Message)"
+        Start-Sleep -Milliseconds 2500
+        return Open-WeChatChatOnce -Hwnd $Hwnd -Group $Group -OpenTimeoutMs $OpenTimeoutMs -OpenDelayMs $OpenDelayMs
+    }
+}
+
+function Open-WeChatChatOnce {
+    param([IntPtr]$Hwnd, [string]$Group, [int]$OpenTimeoutMs, [int]$OpenDelayMs)
     Set-Clipboard -Value $Group
     Send-WeChatKeys -Hwnd $Hwnd -Keys "^f" -DelayMs 300
     Send-WeChatKeys -Hwnd $Hwnd -Keys "^a" -DelayMs 120
