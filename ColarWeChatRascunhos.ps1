@@ -44,6 +44,11 @@ $staleWarning = Get-StaleWorkbookWarning -QueuePath $QueuePath
 if ($staleWarning) {
     Write-ColarLog "AVISO: $staleWarning"
 }
+$saldoWarning = Get-MissingSaldoWarning -Items $items
+if ($saldoWarning) {
+    Write-ColarLog "AVISO: $saldoWarning"
+    Write-Host "ATENCAO: $saldoWarning"
+}
 
 Write-Host ""
 Write-Host "Modo rascunho automatico: vou abrir cada grupo e colar as imagens."
@@ -51,8 +56,9 @@ Write-Host "NAO vou apertar Enter para enviar."
 Write-Host "Nao mexa no mouse/teclado durante a automacao."
 Write-Host ""
 if (-not $AutoStart) {
-    if ($staleWarning) {
-        $answer = Read-Host "A planilha mudou depois de gerar as imagens. Digite S para colar mesmo assim"
+    if ($staleWarning -or $saldoWarning) {
+        $why = if ($staleWarning) { "A planilha mudou depois de gerar as imagens." } else { "Tem cliente sem imagem de saldo." }
+        $answer = Read-Host "$why Digite S para colar mesmo assim"
         if ($answer -notmatch '^[sS]') { throw "Cancelado: rode 2 - Preparar Envio WeChat de novo." }
     } else {
         Read-Host "Aperte ENTER para iniciar" | Out-Null
@@ -74,8 +80,17 @@ for ($i = $StartAt - 1; $i -lt $total; $i++) {
     try {
         $result.Chat = Open-WeChatChat -Hwnd $hwnd -Group $group -OpenTimeoutMs $OpenTimeoutMs -OpenDelayMs $OpenDelayMs
         Write-ColarLog "  chat aberto ($($result.Chat))"
-        $result.Comprovantes = Send-ImagePaste -Hwnd $hwnd -ImagePath ([string]$item.Imagem) -TempDir $WeChatTempDir -Label "comprovantes" -PasteConfirmTimeoutMs $PasteConfirmTimeoutMs -PasteDelayMs $PasteDelayMs
-        if ([string]::IsNullOrWhiteSpace([string]$item.ImagemSaldo)) {
+        $parts = @(Get-QueueImagePaths ([string]$item.Imagem))
+        $result.Comprovantes = if ($parts.Count -eq 0) { "sem_imagem" } else { "colado" }
+        for ($p = 0; $p -lt $parts.Count; $p++) {
+            $label = if ($parts.Count -gt 1) { "comprovantes {0}/{1}" -f ($p + 1), $parts.Count } else { "comprovantes" }
+            $status = Send-ImagePaste -Hwnd $hwnd -ImagePath $parts[$p] -TempDir $WeChatTempDir -Label $label -PasteConfirmTimeoutMs $PasteConfirmTimeoutMs -PasteDelayMs $PasteDelayMs
+            if ($status -eq "falhou") { $result.Comprovantes = "falhou"; break }
+            if ($status -eq "sem_conferencia") { $result.Comprovantes = "sem_conferencia" }
+        }
+        if ($result.Comprovantes -eq "falhou") {
+            $result.Saldo = "nao_tentou"
+        } elseif ([string]::IsNullOrWhiteSpace([string]$item.ImagemSaldo)) {
             $result.Saldo = "sem_imagem"
         } else {
             $result.Saldo = Send-ImagePaste -Hwnd $hwnd -ImagePath ([string]$item.ImagemSaldo) -TempDir $WeChatTempDir -Label "saldo" -PasteConfirmTimeoutMs $PasteConfirmTimeoutMs -PasteDelayMs $PasteDelayMs
@@ -104,6 +119,7 @@ if ($failed.Count -gt 0) {
         $failed.Count, ($lines -join "`n"), $failedPath)
 }
 if ($staleWarning) { $message += "`n`n$staleWarning" }
+if ($saldoWarning) { $message += "`n`n$saldoWarning" }
 Write-Host ""
 Write-Host $message
 if (-not $NoFinalMessage) {
