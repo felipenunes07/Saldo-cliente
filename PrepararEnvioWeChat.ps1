@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$WorkbookPath = "",
     [string]$MapPath = "",
     [switch]$Silent,
@@ -223,15 +223,13 @@ function Get-SaldoBlocksFromValues {
             if ([string]::IsNullOrWhiteSpace($client) -or $map.Contains($client)) { continue }
             if (-not (Test-SaldoAntigoLabel $Values[$r, ($c + 1)])) { continue }
 
-            $outValue = 0.0
-            for ($k = $r + 1; $k -le [Math]::Min($r + 9, $r1); $k++) {
-                if ((Normalize-Text $Values[$k, ($c + 1)]).ToUpperInvariant() -ne "OUT") { continue }
-                if ($c + 2 -le $c1) {
-                    $raw = [string]$Values[$k, ($c + 2)]
-                    $parsed = 0.0
-                    if ([double]::TryParse($raw, [ref]$parsed)) { $outValue = $parsed }
-                }
-                break
+            # Movimento do dia: qualquer valor entre "Saldo Antigo >" e "Saldo Atual >" (IN, CHEQUE, DINHEIRO, ..., OUT).
+            $hasMovement = $false
+            for ($k = $r + 1; $k -le [Math]::Min($r + 8, $r1); $k++) {
+                if ($c + 2 -gt $c1) { break }
+                $raw = [string]$Values[$k, ($c + 2)]
+                $parsed = 0.0
+                if ([double]::TryParse($raw, [ref]$parsed) -and $parsed -ne 0) { $hasMovement = $true; break }
             }
 
             $startRow = $BaseRow + ($r - $r0)
@@ -241,35 +239,29 @@ function Get-SaldoBlocksFromValues {
                 EndRow = $startRow + 9
                 StartCol = $startCol
                 EndCol = $startCol + 2
-                OutValue = $outValue
+                HasMovement = $hasMovement
             }
         }
     }
     return $map
 }
 
-# Cliente sem bloco de IN no Diario mas com OUT no dia: recebe so o print do Saldo Clientes.
-function Get-OutOnlyClients {
+# Cliente sem bloco de IN no Diario mas com movimento no dia (OUT, DINHEIRO, ...): recebe so o print do Saldo Clientes.
+# 04/12/2026: o 29 so teve DINHEIRO 600000 e ficou de fora quando a regra olhava so o OUT.
+function Get-SaldoOnlyClients {
     param([object]$SaldoBlockMap, [string[]]$DiarioClients)
-    return @($SaldoBlockMap.Keys | Where-Object { $DiarioClients -notcontains $_ -and $SaldoBlockMap[$_].OutValue -ne 0 })
+    return @($SaldoBlockMap.Keys | Where-Object { $DiarioClients -notcontains $_ -and $SaldoBlockMap[$_].HasMovement })
 }
 
-# Divide as linhas [FirstRow..] em partes que nao passam de MaxHeight (mesma unidade de RowHeights).
-function Split-RowRanges {
-    param([int]$FirstRow, [double[]]$RowHeights, [double]$MaxHeight)
-    $ranges = @()
-    $start = $FirstRow
-    $height = 0.0
-    for ($i = 0; $i -lt $RowHeights.Count; $i++) {
-        if ($height -gt 0 -and ($height + $RowHeights[$i]) -gt $MaxHeight) {
-            $ranges += [pscustomobject]@{ Start = $start; End = $FirstRow + $i - 1 }
-            $start = $FirstRow + $i
-            $height = 0.0
-        }
-        $height += $RowHeights[$i]
+# Mesmo cliente com dois blocos no Diario mandaria tudo duas vezes no grupo (04/12/2026: 698 repetido no fim).
+function Get-UniqueDiarioBlocks {
+    param([object[]]$Blocks)
+    $seen = @{}
+    foreach ($block in $Blocks) {
+        if ($seen.ContainsKey($block.Cliente)) { continue }
+        $seen[$block.Cliente] = $true
+        $block
     }
-    $ranges += [pscustomobject]@{ Start = $start; End = $FirstRow + $RowHeights.Count - 1 }
-    return $ranges
 }
 
 function Build-SaldoBlockMap {
@@ -370,36 +362,10 @@ function Export-RangeToImage {
     }
 }
 
-function Get-ImageHeight {
-    param([string]$Path)
-    $image = [System.Drawing.Image]::FromFile($Path)
-    try { return $image.Height } finally { $image.Dispose() }
-}
-
-# O WeChat 3.9 nao cola imagem muito alta: 7694 px colou, 10702 e 12046 px nao (01/12 e 02/12/2026, clientes 652 e 1).
-# Acima de MaxHeightPx, exporta o bloco em partes cortadas entre linhas.
-function Export-ComprovanteImages {
-    param([object]$Sheet, [int]$HeaderRow, [int]$TotalRow, [string]$OutputDir, [string]$SafeClient, [int]$MaxHeightPx = 8000)
-    $fullPath = Join-Path $OutputDir ("{0}_comprovantes.png" -f $SafeClient)
-    Export-RangeToImage -Sheet $Sheet -Address "E$($HeaderRow):I$($TotalRow)" -OutputPath $fullPath -Zoom 100 -DisplayGridlines $false
-    $heightPx = Get-ImageHeight $fullPath
-    if ($heightPx -le $MaxHeightPx) { return @($fullPath) }
-
-    $rowHeights = @(for ($row = $HeaderRow; $row -le $TotalRow; $row++) { [double]$Sheet.Rows.Item($row).Height })
-    $totalPoints = ($rowHeights | Measure-Object -Sum).Sum
-    $maxPoints = 0.95 * $MaxHeightPx * $totalPoints / $heightPx
-    $ranges = @(Split-RowRanges -FirstRow $HeaderRow -RowHeights $rowHeights -MaxHeight $maxPoints)
-    Write-PrepareLog "Imagem com $heightPx px de altura: o WeChat nao cola, dividindo em $($ranges.Count) partes"
-    Remove-Item -LiteralPath $fullPath
-
-    $paths = @()
-    for ($part = 1; $part -le $ranges.Count; $part++) {
-        $range = $ranges[$part - 1]
-        $partPath = Join-Path $OutputDir ("{0}_comprovantes_{1}de{2}.png" -f $SafeClient, $part, $ranges.Count)
-        Export-RangeToImage -Sheet $Sheet -Address "E$($range.Start):I$($range.End)" -OutputPath $partPath -Zoom 100 -DisplayGridlines $false
-        $paths += $partPath
-    }
-    return $paths
+# Sempre uma imagem so, com a lista inteira. O Colar manda imagem alta como arquivo, que o WeChat aceita inteira.
+function Export-ComprovanteImage {
+    param([object]$Sheet, [int]$HeaderRow, [int]$TotalRow, [string]$OutputPath)
+    Export-RangeToImage -Sheet $Sheet -Address "E$($HeaderRow):I$($TotalRow)" -OutputPath $OutputPath -Zoom 100 -DisplayGridlines $false
 }
 
 function Export-SaldoImage {
@@ -449,7 +415,10 @@ try {
     Write-PrepareLog "Pasta saida: $outputDir"
 
     Show-Status "Localizando blocos preenchidos..."
-    $blocks = @(Find-DiarioBlocks -Sheet $diario)
+    $allBlocks = @(Find-DiarioBlocks -Sheet $diario)
+    $blocks = @(Get-UniqueDiarioBlocks -Blocks $allBlocks)
+    $repeated = @($allBlocks | Where-Object { $blocks -notcontains $_ } | ForEach-Object { "{0} (linha {1})" -f $_.Cliente, $_.TotalRow })
+    if ($repeated.Count -gt 0) { Write-PrepareLog ("AVISO: cliente repetido no Diario, so o primeiro bloco vai: {0}" -f ($repeated -join ", ")) }
     if ($blocks.Count -eq 0) {
         throw "Nao encontrei blocos preenchidos na aba Diario."
     }
@@ -475,7 +444,8 @@ try {
         $safeClient = ($client -replace '[\\/:*?"<>|]', '_')
         $saldoImagePath = Join-Path $outputDir ("{0}_saldo.png" -f $safeClient)
         Write-PrepareLog "Cliente $client - comprovantes inicio"
-        $imagePaths = @(Export-ComprovanteImages -Sheet $diario -HeaderRow $block.HeaderRow -TotalRow $block.TotalRow -OutputDir $outputDir -SafeClient $safeClient)
+        $imagePath = Join-Path $outputDir ("{0}_comprovantes.png" -f $safeClient)
+        Export-ComprovanteImage -Sheet $diario -HeaderRow $block.HeaderRow -TotalRow $block.TotalRow -OutputPath $imagePath
         Write-PrepareLog "Cliente $client - comprovantes fim"
 
         $saldoStatus = "OK"
@@ -498,8 +468,7 @@ try {
             Status = $status
             StatusSaldo = $saldoStatus
             Comprovantes = $block.FilledCount
-            # Mais de uma imagem (bloco alto dividido) fica separada por "|".
-            Imagem = ($imagePaths -join "|")
+            Imagem = $imagePath
             ImagemSaldo = $saldoImagePath
         }
 
@@ -509,11 +478,11 @@ try {
         Write-PrepareLog "Cliente $client fim - status=$status statusSaldo=$saldoStatus"
     }
 
-    $outOnly = @(Get-OutOnlyClients -SaldoBlockMap $saldoBlockMap -DiarioClients @($blocks | ForEach-Object { $_.Cliente }))
-    Write-PrepareLog ("Clientes so com OUT (sem IN no Diario): {0}" -f ($outOnly -join ", "))
+    $outOnly = @(Get-SaldoOnlyClients -SaldoBlockMap $saldoBlockMap -DiarioClients @($blocks | ForEach-Object { $_.Cliente }))
+    Write-PrepareLog ("Clientes so com saldo (movimento sem IN no Diario): {0}" -f ($outOnly -join ", "))
     foreach ($client in $outOnly) {
         $index++
-        Show-Status "Gerando saldo do cliente $client (so OUT)..."
+        Show-Status "Gerando saldo do cliente $client (sem IN)..."
         $groupName = if ($clientMap.ContainsKey($client)) { [string]$clientMap[$client] } else { "" }
         $saldoImagePath = Join-Path $outputDir ("{0}_saldo.png" -f ($client -replace '[\\/:*?"<>|]', '_'))
         Export-SaldoImage -Sheet $saldoClientes -SaldoBlock $saldoBlockMap[$client] -OutputPath $saldoImagePath
@@ -523,14 +492,14 @@ try {
             Cliente = $client
             GrupoWeChat = $groupName
             Status = $status
-            StatusSaldo = "SO_OUT"
+            StatusSaldo = "SO_SALDO"
             Comprovantes = 0
             Imagem = ""
             ImagemSaldo = $saldoImagePath
         }
         [void]$queue.Add($item)
         if ($status -ne "OK") { [void]$review.Add($item) }
-        Write-PrepareLog "Cliente $client (so OUT) fim - status=$status"
+        Write-PrepareLog "Cliente $client (sem IN) fim - status=$status"
     }
 
     $queuePath = Join-Path $outputDir "fila_envio_wechat.csv"
@@ -541,7 +510,7 @@ try {
         $comprovantesHtml = @(([string]$item.Imagem -split '\|') | Where-Object { $_ } | ForEach-Object {
                 "<img src=""$([System.IO.Path]::GetFileName($_))"" alt=""Comprovantes"">"
             }) -join "`n"
-        if (-not $comprovantesHtml) { $comprovantesHtml = "<p><strong>Sem IN no dia (so OUT).</strong></p>" }
+        if (-not $comprovantesHtml) { $comprovantesHtml = "<p><strong>Sem IN no dia (vai so o saldo).</strong></p>" }
         $saldoImageName = if ([string]::IsNullOrWhiteSpace($item.ImagemSaldo)) { "" } else { [System.IO.Path]::GetFileName($item.ImagemSaldo) }
         $group = [System.Net.WebUtility]::HtmlEncode($item.GrupoWeChat)
         $client = [System.Net.WebUtility]::HtmlEncode($item.Cliente)
@@ -592,7 +561,10 @@ try {
             $saldoReview.Count, (($saldoReview | ForEach-Object { $_.Cliente }) -join ", ")
         Write-PrepareLog $saldoWarning
     }
-    $outOnlyLine = if ($outOnly.Count -gt 0) { "So OUT no dia (vai so o saldo): $($outOnly -join ', ')" } else { "" }
+    if ($repeated.Count -gt 0) {
+        $saldoWarning = ("ATENCAO: cliente repetido no Diario, foi so o primeiro bloco: {0}`n{1}" -f ($repeated -join ", "), $saldoWarning).Trim()
+    }
+    $outOnlyLine = if ($outOnly.Count -gt 0) { "Sem IN mas com movimento (vai so o saldo): $($outOnly -join ', ')" } else { "" }
 
     $summaryPath = Join-Path $outputDir "LEIA_ME.txt"
     @(

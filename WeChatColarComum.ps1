@@ -168,14 +168,23 @@ function Select-QueueFile {
     throw "Nenhuma fila foi selecionada."
 }
 
+# Imagem alta (lista grande de comprovantes) vai como arquivo: como bitmap o WeChat nao cola acima de ~10000 px
+# (652 e 1 em 01/12 e 02/12/2026), mas o mesmo PNG de 10702 px colou inteiro quando o Felipe colou o arquivo.
 function Copy-ImageToClipboard {
-    param([string]$Path)
+    param([string]$Path, [int]$MaxBitmapHeight = 8000)
     if (-not (Test-Path -LiteralPath $Path)) { throw "Imagem nao encontrada: $Path" }
+    $Path = (Resolve-Path -LiteralPath $Path).Path
     $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
     try {
         $image = [Drawing.Image]::FromStream($stream)
-        $bitmap = New-Object Drawing.Bitmap $image
-        [Windows.Forms.Clipboard]::SetImage($bitmap)
+        if ($image.Height -gt $MaxBitmapHeight) {
+            $files = New-Object Collections.Specialized.StringCollection
+            [void]$files.Add($Path)
+            [Windows.Forms.Clipboard]::SetFileDropList($files)
+        } else {
+            $bitmap = New-Object Drawing.Bitmap $image
+            [Windows.Forms.Clipboard]::SetImage($bitmap)
+        }
     } finally {
         if ($image) { $image.Dispose() }
         $stream.Dispose()

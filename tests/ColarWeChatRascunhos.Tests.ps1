@@ -155,3 +155,33 @@ Describe "Get-MissingSaldoWarning" {
         Get-MissingSaldoWarning -Items @([pscustomobject]@{ Cliente = "16"; StatusSaldo = "OK"; ImagemSaldo = "C:\x\16_saldo.png" }) | Should BeNullOrEmpty
     }
 }
+
+Describe "Copy-ImageToClipboard" {
+    Add-Type -AssemblyName System.Drawing
+    $dir = Join-Path $env:TEMP ("colar_test_" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $dir | Out-Null
+    function New-TestPng([string]$Path, [int]$Height) {
+        $bmp = New-Object Drawing.Bitmap 20, $Height
+        try { $bmp.Save($Path, [Drawing.Imaging.ImageFormat]::Png) } finally { $bmp.Dispose() }
+    }
+    try {
+        It "imagem alta vai como arquivo, inteira (02/12: 652 com 10702 px so colou assim)" {
+            $tall = Join-Path $dir "652_comprovantes.png"
+            New-TestPng $tall 10702
+            Copy-ImageToClipboard -Path $tall
+            $files = [Windows.Forms.Clipboard]::GetFileDropList()
+            $files.Count | Should Be 1
+            $files[0] | Should Be $tall
+        }
+        It "imagem normal continua indo como imagem" {
+            $small = Join-Path $dir "16_comprovantes.png"
+            New-TestPng $small 600
+            Copy-ImageToClipboard -Path $small
+            [Windows.Forms.Clipboard]::ContainsImage() | Should Be $true
+            [Windows.Forms.Clipboard]::ContainsFileDropList() | Should Be $false
+        }
+    } finally {
+        [Windows.Forms.Clipboard]::Clear()
+        Remove-Item -LiteralPath $dir -Recurse -Force
+    }
+}
