@@ -13,7 +13,9 @@ Codigo de saida: 0 = arquivou (ou origem vazia), 2 = este dia ja estava arquivad
 O que faz, nesta ordem:
   1. recusa se o Historico ou a origem estiverem abertos no Excel (~$)
   2. guarda por chave exata, no IN e no OUT: tudo ja estava = dia ja arquivado (sai com 2);
-     so uma parte ja estava = PARA e mostra as linhas (use --aceitar-repetidos se forem movimentos de verdade)
+     so uma parte ja estava = PARA e mostra as linhas (use --aceitar-repetidos se forem movimentos de verdade).
+     Excecao: ate 3 linhas repetidas no IN, e no maximo 1% delas, passam com AVISO na tela (lancamento
+     atrasado digitado no dia seguinte). No OUT a tolerancia e zero.
   3. monta as linhas novas com os MESMOS estilos das ultimas linhas de dados de cada aba (nunca indice fixo)
   4. confere: linhas antigas identicas, numeracao crescente sem duplicata, zip integro
   5. backup em <ano>\\_bkp, troca o arquivo e confere o MD5 no disco
@@ -65,12 +67,25 @@ def chave_out(data, cliente, valor, status, motivo):
     return (_num(data), _str(cliente), _num(valor), _str(status), _str(motivo))
 
 
+# Tolerancia de linha repetida no IN. O IN acumula varias datas e a usuaria digita
+# lancamentos atrasados no dia seguinte, entao uma colisao isolada e movimento de
+# verdade, nao lote repetido (medido em 08/12/2026: 1 linha em 1.034). Acima disso
+# e um lote arquivado de novo e precisa parar. No OUT a tolerancia e ZERO: sao poucas
+# linhas, de valor alto, e repetida ali e erro provavel.
+TOLERA_IN_ABS = 3
+TOLERA_IN_FRAC = 0.01
+
+
 def decidir(n_in, dup_in, n_out, dup_out):
     if n_in + n_out == 0:
         return "vazio"
     if dup_in == n_in and dup_out == n_out:
         return "ja_arquivado"
-    if dup_in or dup_out:
+    if dup_out:
+        return "parcial"
+    if dup_in:
+        if dup_in <= TOLERA_IN_ABS and dup_in <= n_in * TOLERA_IN_FRAC:
+            return "arquivar_com_aviso"
         return "parcial"
     return "arquivar"
 
@@ -198,6 +213,11 @@ def main():
     if decisao == "ja_arquivado":
         print("JA ARQUIVADO: todas as linhas deste dia ja estao no Historico. Nada gravado.")
         sys.exit(2)
+    if decisao == "arquivar_com_aviso" and not aceitar:
+        print(f"AVISO: {len(rep_in)} linha(s) do IN ja estavam no Historico e vao ser gravadas de novo.")
+        print("       Dentro da tolerancia (lancamento atrasado digitado no dia seguinte). Confira depois:")
+        for r in rep_in:
+            print("   ", [txt(serial(v)) if v is not None else "" for v in r])
     if decisao == "parcial" and not aceitar:
         print("PARAR: parte das linhas ja esta no Historico (arquivar de novo duplicaria). Exemplos:")
         for r in (rep_in[:5] + rep_out[:5]):
