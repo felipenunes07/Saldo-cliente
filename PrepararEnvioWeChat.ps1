@@ -264,6 +264,57 @@ function Get-UniqueDiarioBlocks {
     }
 }
 
+# Cliente com mais de um OUT no dia recebe tambem o print da aba OUT so com as linhas dele (16/12/2026: 991 e 16).
+# Devolve cliente -> linhas da aba (numeracao do Excel), na ordem em que o cliente aparece.
+function Get-ClientesComVariosOut {
+    param([object[,]]$Values, [int]$BaseRow = 1)
+    $rowsByClient = [ordered]@{}
+    $r0 = $Values.GetLowerBound(0); $r1 = $Values.GetUpperBound(0)
+    $c0 = $Values.GetLowerBound(1)
+    for ($r = $r0 + 1; $r -le $r1; $r++) {
+        $client = Normalize-Text $Values[$r, ($c0 + 1)]
+        if ([string]::IsNullOrWhiteSpace($client)) { continue }
+        $raw = [string]$Values[$r, ($c0 + 2)]
+        $amount = 0.0
+        if (-not [double]::TryParse($raw, [ref]$amount) -or $amount -eq 0) { continue }
+        if (-not $rowsByClient.Contains($client)) { $rowsByClient[$client] = New-Object System.Collections.ArrayList }
+        [void]$rowsByClient[$client].Add($BaseRow + ($r - $r0))
+    }
+    $map = [ordered]@{}
+    foreach ($client in $rowsByClient.Keys) {
+        if ($rowsByClient[$client].Count -gt 1) { $map[$client] = @($rowsByClient[$client]) }
+    }
+    return $map
+}
+
+function Build-OutMap {
+    param([object]$Sheet)
+    $usedRange = $Sheet.Range("A1:E" + $Sheet.UsedRange.Rows.Count)
+    $values = $usedRange.Value2
+    if ($null -eq $values) { return [ordered]@{} }
+    $map = Get-ClientesComVariosOut -Values $values -BaseRow 1
+    Write-PrepareLog ("Aba OUT: clientes com mais de um OUT: {0}" -f (@($map.Keys) -join ", "))
+    return $map
+}
+
+# Print do cabecalho da aba OUT + so as linhas do cliente, como se tivesse filtrado o CLIENT na mao.
+function Export-OutImage {
+    param([object]$Sheet, [int[]]$Rows, [string]$OutputPath)
+    if ($Sheet.FilterMode) { try { $Sheet.ShowAllData() } catch {} }
+    $lastRow = ($Rows | Measure-Object -Maximum).Maximum
+    $hidden = New-Object System.Collections.ArrayList
+    try {
+        for ($r = 2; $r -le $lastRow; $r++) {
+            if ($Rows -contains $r) { continue }
+            $Sheet.Rows($r).Hidden = $true
+            [void]$hidden.Add($r)
+        }
+        Export-RangeToImage -Sheet $Sheet -Address "A1:E$lastRow" -OutputPath $OutputPath -Zoom 200 -DisplayGridlines $true
+    } finally {
+        if ($hidden.Count -gt 0) { $Sheet.Range("A2:A$lastRow").EntireRow.Hidden = $false }
+    }
+}
+
 function Build-SaldoBlockMap {
     param([object]$Sheet)
 
@@ -424,6 +475,16 @@ try {
     }
     Write-PrepareLog "Blocos preenchidos no Diario: $($blocks.Count)"
     $saldoBlockMap = Build-SaldoBlockMap -Sheet $saldoClientes
+    $outSheet = Get-WorksheetByName -Workbook $workbook -Name "OUT"
+    $outMap = Build-OutMap -Sheet $outSheet
+    $exportOut = {
+        param([string]$Client, [string]$SafeClient)
+        if (-not $outMap.Contains($Client)) { return "" }
+        $path = Join-Path $outputDir ("{0}_out.png" -f $SafeClient)
+        Write-PrepareLog "Cliente $Client - OUT linhas $(@($outMap[$Client]) -join ',')"
+        Export-OutImage -Sheet $outSheet -Rows @($outMap[$Client]) -OutputPath $path
+        return $path
+    }
 
     $queue = New-Object System.Collections.ArrayList
     $review = New-Object System.Collections.ArrayList
@@ -459,6 +520,7 @@ try {
         } else {
             Export-SaldoImage -Sheet $saldoClientes -SaldoBlock $saldoBlockMap[$client] -OutputPath $saldoImagePath
         }
+        $outImagePath = & $exportOut $client $safeClient
 
         $status = if ([string]::IsNullOrWhiteSpace($groupName)) { "REVISAR_MAPEAMENTO" } else { "OK" }
         $item = [pscustomobject]@{
@@ -470,6 +532,7 @@ try {
             Comprovantes = $block.FilledCount
             Imagem = $imagePath
             ImagemSaldo = $saldoImagePath
+            ImagemOut = $outImagePath
         }
 
         [void]$queue.Add($item)
@@ -486,6 +549,7 @@ try {
         $groupName = if ($clientMap.ContainsKey($client)) { [string]$clientMap[$client] } else { "" }
         $saldoImagePath = Join-Path $outputDir ("{0}_saldo.png" -f ($client -replace '[\\/:*?"<>|]', '_'))
         Export-SaldoImage -Sheet $saldoClientes -SaldoBlock $saldoBlockMap[$client] -OutputPath $saldoImagePath
+        $outImagePath = & $exportOut $client ($client -replace '[\\/:*?"<>|]', '_')
         $status = if ([string]::IsNullOrWhiteSpace($groupName)) { "REVISAR_MAPEAMENTO" } else { "OK" }
         $item = [pscustomobject]@{
             Ordem = $index
@@ -496,6 +560,7 @@ try {
             Comprovantes = 0
             Imagem = ""
             ImagemSaldo = $saldoImagePath
+            ImagemOut = $outImagePath
         }
         [void]$queue.Add($item)
         if ($status -ne "OK") { [void]$review.Add($item) }
@@ -517,6 +582,7 @@ try {
         $status = [System.Net.WebUtility]::HtmlEncode($item.Status)
         $statusSaldo = [System.Net.WebUtility]::HtmlEncode($item.StatusSaldo)
         $saldoHtml = if ([string]::IsNullOrWhiteSpace($saldoImageName)) { "<p><strong>Sem imagem de Saldo Clientes.</strong></p>" } else { "<img src=""$saldoImageName"" alt=""Saldo Cliente $client"">" }
+        $outHtml = if ([string]::IsNullOrWhiteSpace($item.ImagemOut)) { "" } else { "<h2>OUTs do dia</h2>`n  <img src=""$([System.IO.Path]::GetFileName($item.ImagemOut))"" alt=""OUTs $client"">" }
         @"
 <section class="item">
   <div class="meta">
@@ -529,6 +595,7 @@ try {
   $comprovantesHtml
   <h2>Saldo Clientes</h2>
   $saldoHtml
+  $outHtml
 </section>
 "@
     }
