@@ -7,10 +7,14 @@
     [int]$PasteConfirmTimeoutMs = 4000,
     [string]$WeChatTempDir = "",
     [switch]$AutoStart,
-    [switch]$NoFinalMessage
+    [switch]$NoFinalMessage,
+    [switch]$NoReverse
 )
 
 # Cola os rascunhos (comprovantes + saldo) em cada grupo do WeChat, sem apertar Enter para enviar.
+# Por padrao cola do ULTIMO para o PRIMEIRO da fila: como o WeChat joga o chat mais recente para o
+# topo da lista, colar de tras para frente deixa a barra lateral na mesma ordem da planilha
+# (primeiro cliente da planilha = primeiro chat de cima). Use -NoReverse para colar na ordem da fila.
 # O que nao passar na conferencia (WeChatColarComum.ps1) vai para falhas_colar_wechat_*.csv.
 
 $ErrorActionPreference = "Stop"
@@ -28,11 +32,21 @@ $items = @($allItems | Where-Object { $_.Status -eq "OK" })
 if ($items.Count -eq 0) {
     throw "Nao encontrei itens com Status OK na fila:`n$QueuePath"
 }
+# Ordem original da fila, guardada para o log e para o CSV de falhas.
+$queueOrder = $items
+if (-not $NoReverse -and $items.Count -gt 1) {
+    $items = @($items[($items.Count - 1)..0])
+}
 if ($StartAt -lt 1) { $StartAt = 1 }
 
 Start-ColarLog -QueueDir $queueDir -Prefix "colar_wechat_log"
 if ([string]::IsNullOrWhiteSpace($WeChatTempDir)) { $WeChatTempDir = Find-WeChatTempDir }
 Write-ColarLog "Fila: $QueuePath"
+if ($NoReverse) {
+    Write-ColarLog "Ordem de colagem: da fila (primeiro -> ultimo)."
+} else {
+    Write-ColarLog "Ordem de colagem: invertida (ultimo -> primeiro), para a lista do WeChat ficar na ordem da planilha."
+}
 Write-ColarLog ("Itens OK: {0} (fora da fila por falta de grupo no mapa: {1})" -f $items.Count, (@($allItems | Where-Object { $_.Status -ne "OK" } | ForEach-Object { $_.Cliente }) -join ", "))
 if ($WeChatTempDir) {
     Write-ColarLog "Conferencia de colagem pela pasta: $WeChatTempDir"
@@ -74,9 +88,11 @@ for ($i = $StartAt - 1; $i -lt $total; $i++) {
     $item = $items[$i]
     $group = [string]$item.GrupoWeChat
     $client = [string]$item.Cliente
-    $result = [pscustomobject]@{ Item = $item; Cliente = $client; Grupo = $group; Chat = ""; Comprovantes = ""; Saldo = ""; Ok = $false; Erro = "" }
+    $result = [pscustomobject]@{ Item = $item; Cliente = $client; Grupo = $group; Chat = ""; Comprovantes = ""; Saldo = ""; Out = ""; Ok = $false; Erro = "" }
     Write-Progress -Activity "Colando rascunhos no WeChat" -Status "Cliente $client -> $group" -PercentComplete ([int](($i + 1) / $total * 100))
-    Write-ColarLog ("[{0}/{1}] {2} -> {3}" -f ($i + 1), $total, $client, $group)
+    $planilhaPos = [string]$item.Ordem
+    if ([string]::IsNullOrWhiteSpace($planilhaPos)) { $planilhaPos = "?" }
+    Write-ColarLog ("[{0}/{1}] (planilha #{2}) {3} -> {4}" -f ($i + 1), $total, $planilhaPos, $client, $group)
     try {
         $result.Chat = Open-WeChatChat -Hwnd $hwnd -Group $group -OpenTimeoutMs $OpenTimeoutMs -OpenDelayMs $OpenDelayMs
         Write-ColarLog "  chat aberto ($($result.Chat))"
@@ -95,7 +111,15 @@ for ($i = $StartAt - 1; $i -lt $total; $i++) {
         } else {
             $result.Saldo = Send-ImagePaste -Hwnd $hwnd -ImagePath ([string]$item.ImagemSaldo) -TempDir $WeChatTempDir -Label "saldo" -PasteConfirmTimeoutMs $PasteConfirmTimeoutMs -PasteDelayMs $PasteDelayMs
         }
-        $result.Ok = ($result.Comprovantes -ne "falhou" -and $result.Saldo -ne "falhou")
+        # Cliente com mais de um OUT no dia: terceira imagem, a aba OUT filtrada nele.
+        if ([string]::IsNullOrWhiteSpace([string]$item.ImagemOut)) {
+            $result.Out = "sem_imagem"
+        } elseif ($result.Comprovantes -eq "falhou" -or $result.Saldo -eq "falhou") {
+            $result.Out = "nao_tentou"
+        } else {
+            $result.Out = Send-ImagePaste -Hwnd $hwnd -ImagePath ([string]$item.ImagemOut) -TempDir $WeChatTempDir -Label "out" -PasteConfirmTimeoutMs $PasteConfirmTimeoutMs -PasteDelayMs $PasteDelayMs
+        }
+        $result.Ok = ($result.Comprovantes -ne "falhou" -and $result.Saldo -ne "falhou" -and $result.Out -ne "falhou" -and $result.Out -ne "nao_tentou")
         if (-not $result.Ok) { $result.Erro = "imagem nao colou" }
     } catch {
         $result.Erro = $_.Exception.Message
@@ -106,10 +130,14 @@ for ($i = $StartAt - 1; $i -lt $total; $i++) {
 Write-Progress -Activity "Colando rascunhos no WeChat" -Completed
 
 $failed = @($results | Where-Object { -not $_.Ok })
-$failedPath = Export-FailedQueue -Items @($failed | ForEach-Object { $_.Item }) -Directory $queueDir -Prefix "falhas_colar_wechat"
+# O CSV de falhas sai sempre na ordem da planilha, nunca na ordem invertida de colagem:
+# assim, ao arrastar esse CSV de volta no .bat, ele e invertido de novo e cai na ordem certa.
+$failedClients = @($failed | ForEach-Object { [string]$_.Cliente })
+$failedItems = @($queueOrder | Where-Object { $failedClients -contains [string]$_.Cliente })
+$failedPath = Export-FailedQueue -Items $failedItems -Directory $queueDir -Prefix "falhas_colar_wechat"
 Write-ColarLog ("Fim: {0} de {1} clientes com tudo colado." -f ($results.Count - $failed.Count), $results.Count)
 foreach ($f in $failed) {
-    Write-ColarLog ("FALHOU {0} ({1}): chat={2} comprovantes={3} saldo={4} {5}" -f $f.Cliente, $f.Grupo, $f.Chat, $f.Comprovantes, $f.Saldo, $f.Erro)
+    Write-ColarLog ("FALHOU {0} ({1}): chat={2} comprovantes={3} saldo={4} out={5} {6}" -f $f.Cliente, $f.Grupo, $f.Chat, $f.Comprovantes, $f.Saldo, $f.Out, $f.Erro)
 }
 
 $message = "Rascunhos colados no WeChat. Confira antes de enviar."

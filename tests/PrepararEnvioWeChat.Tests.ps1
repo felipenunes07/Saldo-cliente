@@ -94,3 +94,29 @@ Describe "Get-UniqueDiarioBlocks" {
         ($unique | ForEach-Object { "{0}@{1}" -f $_.Cliente, $_.HeaderRow }) -join "," | Should Be "698@1045,331@3190"
     }
 }
+
+Describe "Get-ClientesComVariosOut" {
+    # Aba OUT de 16/12/2026: 991 e 16 com dois OUT cada, linhas vazias no fim com so a data.
+    $values = New-SaldoValues @(
+        @("Data", "CLIENT", "OUT", "STATUS", "MOTIVO"),
+        @(46372.0, 808.0, -598000.0, "OK", "OUT"),
+        @(46372.0, 16.0, -294250.0, "OK", "OUT"),
+        @(46372.0, "116A", -1070366.0, "OK", "OUT"),
+        @(46372.0, 991.0, -119829.0, "OK", "OUT"),
+        @(46372.0, 16.0, -46501.0, "OK", "OUT"),
+        @(46372.0, 991.0, -27459.0, "OK", "OUT"),
+        @(46372.0, "116A", $null, $null, $null),
+        @(46372.0, $null, $null, $null, $null)
+    )
+    $map = Get-ClientesComVariosOut -Values $values
+
+    It "pega so quem teve mais de um OUT, na ordem da aba" {
+        @($map.Keys) -join "," | Should Be "16,991"
+    }
+    It "guarda as linhas de cada OUT do cliente" {
+        @($map["991"]) -join "," | Should Be "5,7"
+    }
+    It "linha sem valor nao conta como OUT" {
+        $map.Contains("116A") | Should Be $false
+    }
+}

@@ -26,6 +26,26 @@ class Decidir(unittest.TestCase):
     def test_dia_so_com_out_ja_arquivado(self):
         self.assertEqual(decidir(n_in=0, dup_in=0, n_out=5, dup_out=5), "ja_arquivado")
 
+    def test_uma_linha_do_in_repetida_passa_com_aviso(self):
+        # 08/12/2026: 1 em 1.034. Lancamento atrasado digitado no dia seguinte,
+        # nao lote repetido. Antes travava o rollover do dia inteiro.
+        self.assertEqual(decidir(n_in=1034, dup_in=1, n_out=4, dup_out=0), "arquivar_com_aviso")
+
+    def test_tres_linhas_do_in_repetidas_ainda_passam(self):
+        self.assertEqual(decidir(n_in=1034, dup_in=3, n_out=4, dup_out=0), "arquivar_com_aviso")
+
+    def test_quatro_linhas_do_in_repetidas_param(self):
+        # acima do limite absoluto: nao e mais colisao isolada
+        self.assertEqual(decidir(n_in=1034, dup_in=4, n_out=4, dup_out=0), "parcial")
+
+    def test_in_pequeno_nao_ganha_tolerancia(self):
+        # 1 de 20 e 5%: proporcao alta demais para ser lancamento atrasado
+        self.assertEqual(decidir(n_in=20, dup_in=1, n_out=0, dup_out=0), "parcial")
+
+    def test_out_repetido_nunca_tem_tolerancia(self):
+        # linha de OUT e valor alto; repetida ali para sempre
+        self.assertEqual(decidir(n_in=1034, dup_in=0, n_out=4, dup_out=1), "parcial")
+
     def test_origem_vazia_nao_grava(self):
         self.assertEqual(decidir(n_in=0, dup_in=0, n_out=0, dup_out=0), "vazio")
 
