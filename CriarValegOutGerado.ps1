@@ -143,6 +143,7 @@ function Find-TemplatePath {
     $candidate = Get-ChildItem -LiteralPath $root -Recurse -File -Filter "VALEG + OUT *.xlsx" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.DirectoryName -ne $BaseDir -and
+            $_.Name -ne $script:TargetFileName -and
             $_.Name -notmatch "TESTE|LIMPO|CORRIGIDO|COMPLETO|GERADO|FINAL"
         } |
         Sort-Object LastWriteTime -Descending |
@@ -167,6 +168,7 @@ function Resolve-OpenableTemplatePath {
     Get-ChildItem -LiteralPath $root -Recurse -File -Filter "VALEG + OUT *.xlsx" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.DirectoryName -ne $BaseDir -and
+            $_.Name -ne $script:TargetFileName -and
             $_.Name -notmatch "TESTE|LIMPO|CORRIGIDO|COMPLETO|GERADO|FINAL"
         } |
         Sort-Object LastWriteTime -Descending |
@@ -213,6 +215,7 @@ function Resolve-ValegFormatTemplatePath {
     $candidates = Get-ChildItem -LiteralPath $root -Recurse -File -Filter "VALEG + OUT *.xlsx" -ErrorAction SilentlyContinue |
         Where-Object {
             $_.DirectoryName -ne $BaseDir -and
+            $_.Name -ne $script:TargetFileName -and
             $_.Name -notmatch "TESTE|LIMPO|CORRIGIDO|COMPLETO|GERADO|FINAL"
         } |
         Sort-Object LastWriteTime -Descending |
@@ -778,6 +781,13 @@ function Paste-PdfToWeChatDraft {
     Trace-Step "PDF colado no WeChat"
 }
 
+function Assert-TargetOpened {
+    param([object]$Workbook, [string]$Path)
+    if ($null -ne $Workbook) { return }
+    $name = [System.IO.Path]::GetFileName($Path)
+    throw "O Excel nao conseguiu abrir '$name'. Provavelmente ja existe outra planilha com esse mesmo nome aberta no Excel. Feche todas as janelas do Excel (inclusive as 'Somente Leitura') e rode de novo.`n`n$Path"
+}
+
 $targetWasDefault = [string]::IsNullOrWhiteSpace($TargetPath)
 if ([string]::IsNullOrWhiteSpace($WorkbookPath)) { $WorkbookPath = Select-WorkbookPath }
 $WorkbookPath = (Resolve-Path -LiteralPath $WorkbookPath).Path
@@ -801,6 +811,12 @@ try {
 
     $dateText = Get-DateText -Workbook $sourceWorkbook -Path $WorkbookPath
     $dateFileText = $dateText.Replace("/", ".")
+    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
+        $TargetPath = Join-Path $baseDir "VALEG + OUT $dateFileText.xlsx"
+    }
+    # O Excel nao abre duas planilhas com o mesmo nome. Um modelo com o nome do
+    # destino faria o Open do destino devolver nulo.
+    $script:TargetFileName = [System.IO.Path]::GetFileName($TargetPath)
     if ([string]::IsNullOrWhiteSpace($TemplatePath)) {
         $TemplatePath = Find-TemplatePath -BaseDir $baseDir -DateFileText $dateFileText
     }
@@ -812,9 +828,6 @@ try {
     $valegFormatTemplatePath = Resolve-ValegFormatTemplatePath -Excel $excel -BaseDir $baseDir
     Trace-Step "modelo formato VALEG: $valegFormatTemplatePath"
 
-    if ([string]::IsNullOrWhiteSpace($TargetPath)) {
-        $TargetPath = Join-Path $baseDir "VALEG + OUT $dateFileText.xlsx"
-    }
     $pdfPath = [System.IO.Path]::ChangeExtension($TargetPath, ".pdf")
 
     $targetFullPath = [System.IO.Path]::GetFullPath($TargetPath)
@@ -833,6 +846,7 @@ try {
     if ($targetIsTemplate) {
         Trace-Step "abrindo destino como modelo"
         $targetWorkbook = $excel.Workbooks.Open($TargetPath, 0, $false)
+        Assert-TargetOpened -Workbook $targetWorkbook -Path $TargetPath
         $templateWorkbook = $targetWorkbook
         $sheet = $targetWorkbook.Worksheets.Item("PAGAMENTOS")
         $templateSheet = $sheet
@@ -847,6 +861,7 @@ try {
         }
         Trace-Step "abrindo destino"
         $targetWorkbook = $excel.Workbooks.Open($TargetPath, 0, $false)
+        Assert-TargetOpened -Workbook $targetWorkbook -Path $TargetPath
         $sheet = $targetWorkbook.Worksheets.Item("PAGAMENTOS")
         Trace-Step "destino aberto"
     }
